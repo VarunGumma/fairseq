@@ -224,7 +224,7 @@ class Dictionary:
         ...
         ```
         """
-        d = cls(add_special_symbols=add_special_symbols)
+        d = cls() if add_special_symbols else cls(add_special_symbols=False)
         d.add_from_file(f)
         return d
 

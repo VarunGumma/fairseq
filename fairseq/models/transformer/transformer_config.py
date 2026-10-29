@@ -24,21 +24,54 @@ _NAME_PARSER = r"(decoder|encoder|quant_noise)_(.*)"
 
 @dataclass
 class EncDecBaseConfig(FairseqDataclass):
+    recurrent_stacking: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "number of recurrent stackings for the encoder and decoder layers"
+        },
+    )
     embed_path: Optional[str] = field(
         default=None, metadata={"help": "path to pre-trained embedding"}
     )
     embed_dim: Optional[int] = field(
         default=512, metadata={"help": "embedding dimension"}
     )
+    factorized_embed_dim: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "hidden dimension for the factorized embeddings."
+            "If this argument is specified, regular embeddings will be skipped and factorized embeddings will be generated"
+            "Nevertheless, embed_dim parameter must be specified"
+        },
+    )
     ffn_embed_dim: int = field(
-        default=2048, metadata={"help": "embedding dimension for FFN"}
+        default=2048,
+        metadata={"help": "embedding dimension for FFN, also works for GLU"},
     )
     layers: int = field(default=6, metadata={"help": "number of layers"})
     attention_heads: int = field(
         default=8, metadata={"help": "number of attention heads"}
     )
+    kv_attention_heads: Optional[int] = field(
+        default=None, metadata={"help": "number of attention heads for key and value"}
+    )
     normalize_before: bool = field(
         default=False, metadata={"help": "apply layernorm before each block"}
+    )
+    use_glu: bool = field(
+        default=False,
+        metadata={
+            "help": "use a GLU module instead of FFN in the transformer layers, similar to Llama2. It uses the ffn_embed_dim as the intermediate dimension"
+        },
+    )
+    use_mlp: bool = field(
+        default=False,
+        metadata={
+            "help": "use a MLP module instead of FFN in the transformer layers. It uses the ffn_embed_dim as the intermediate dimension"
+        },
+    )
+    use_rmsnorm: bool = field(
+        default=False, metadata={"help": "use RMSNorm instead of LayerNorm"}
     )
     learned_pos: bool = field(
         default=False, metadata={"help": "use learned positional embeddings"}
@@ -48,7 +81,6 @@ class EncDecBaseConfig(FairseqDataclass):
     layers_to_keep: Optional[List[int]] = field(
         default=None, metadata={"help": "which layers to *keep* when pruning"}
     )
-
     xformers_att_config: Optional[str] = field(
         default=None,
         metadata={
@@ -111,13 +143,13 @@ class TransformerConfig(FairseqDataclass):
         },
     )
     adaptive_input: bool = False
-    encoder: EncDecBaseConfig = EncDecBaseConfig()
+    encoder: EncDecBaseConfig = field(default=EncDecBaseConfig)
     # TODO should really be in the encoder config
     max_source_positions: int = field(
         default=DEFAULT_MAX_SOURCE_POSITIONS,
         metadata={"help": "Maximum input length supported by the encoder"},
     )
-    decoder: DecoderConfig = DecoderConfig()
+    decoder: DecoderConfig = field(default=DecoderConfig)
     # TODO should really be in the decoder config
     max_target_positions: int = field(
         default=DEFAULT_MAX_TARGET_POSITIONS,
@@ -196,8 +228,28 @@ class TransformerConfig(FairseqDataclass):
     cross_self_attention: bool = field(
         default=False, metadata={"help": "perform cross+self-attention"}
     )
+    attn_implementation: ChoiceEnum(
+        ["fast", "fast_fused", "fast_gqa", "fast_gqa_fused", "fairseq"]
+    ) = field(
+        default="fairseq",
+        metadata={"help": "Mainly added for RoPE/LoRA and efficiency"},
+    )
+    lora_args: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "LoRA arguments (rank, alpha, dropout, target_modules, rank_scaled)"
+        },
+    )
+    rope_args: Optional[str] = field(
+        default=None,
+        metadata={"help": "RoPE arguments (theta, use_xpos, xpos_scale_base)"},
+    )
+    alibi_args: Optional[str] = field(
+        default=None, metadata={"help": "ALiBi arguments (type)"}
+    )
+
     # args for Training with Quantization Noise for Extreme Model Compression ({Fan*, Stock*} et al., 2020)
-    quant_noise: QuantNoiseConfig = field(default=QuantNoiseConfig())
+    quant_noise: QuantNoiseConfig = field(default=QuantNoiseConfig)
     min_params_to_wrap: int = field(
         default=DEFAULT_MIN_PARAMS_TO_WRAP,
         metadata={
@@ -329,9 +381,7 @@ class TransformerConfig(FairseqDataclass):
             args_dict = (
                 args._asdict()
                 if safe_hasattr(args, "_asdict")
-                else vars(args)
-                if safe_hasattr(args, "__dict__")
-                else {}
+                else vars(args) if safe_hasattr(args, "__dict__") else {}
             )  # namedtupled doesn't have __dict__ :-/
             for key, value in args_dict.items():
                 if key not in seen:

@@ -136,6 +136,10 @@ class CommonConfig(FairseqDataclass):
         default=None,
         metadata={"help": "Weights and Biases project name to use for logging"},
     )
+    wandb_run_name: Optional[str] = field(
+        default=None,
+        metadata={"help": "Weights and Biases run name to use for logging"},
+    )
     azureml_logging: Optional[bool] = field(
         default=False,
         metadata={"help": "Log scalars to AzureML context"},
@@ -249,6 +253,9 @@ class CommonConfig(FairseqDataclass):
         metadata={
             "help": "path to run plasma_store, defaults to /tmp/plasma. Paths outside /tmp tend to fail."
         },
+    )
+    run_sanity_validation_steps: bool = field(
+        default=False, metadata={"help": "whether to run one validation sanity epoch"}
     )
 
 
@@ -776,6 +783,16 @@ class CheckpointConfig(FairseqDataclass):
             "argparse_alias": "--save-async",
         },
     )
+    ### EXPERIMENTAL :: NOT TO BE USED UNTIL TESTED ###
+    load_checkpoint_liberally: bool = field(
+        default=False,
+        metadata={
+            "help": "leads the checkpoint in non-strict manner,"
+            "i.e., any architecture differences can be accomodated - "
+            "mainly helpful while training with adapters"
+        },
+    )
+    ### EXPERIMENTAL :: NOT TO BE USED UNTIL TESTED ###
     model_parallel_size: int = II("common.model_parallel_size")
 
 
@@ -1053,6 +1070,12 @@ class CommonEvalConfig(FairseqDataclass):
     results_path: Optional[str] = field(
         default=None, metadata={"help": "path to save eval results (optional)"}
     )
+    torch_compile: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "compile PyTorch model for faster execution",
+        },
+    )
 
 
 @dataclass
@@ -1126,16 +1149,18 @@ class EMAConfig(FairseqDataclass):
 
 @dataclass
 class FairseqConfig(FairseqDataclass):
-    common: CommonConfig = CommonConfig()
-    common_eval: CommonEvalConfig = CommonEvalConfig()
-    distributed_training: DistributedTrainingConfig = DistributedTrainingConfig()
-    dataset: DatasetConfig = DatasetConfig()
-    optimization: OptimizationConfig = OptimizationConfig()
-    checkpoint: CheckpointConfig = CheckpointConfig()
-    bmuf: FairseqBMUFConfig = FairseqBMUFConfig()
-    generation: GenerationConfig = GenerationConfig()
-    eval_lm: EvalLMConfig = EvalLMConfig()
-    interactive: InteractiveConfig = InteractiveConfig()
+    common: CommonConfig = field(default=CommonConfig)
+    common_eval: CommonEvalConfig = field(default=CommonEvalConfig)
+    distributed_training: DistributedTrainingConfig = field(
+        default=DistributedTrainingConfig
+    )
+    dataset: DatasetConfig = field(default=DatasetConfig)
+    optimization: OptimizationConfig = field(default=OptimizationConfig)
+    checkpoint: CheckpointConfig = field(default=CheckpointConfig)
+    bmuf: FairseqBMUFConfig = field(default=FairseqBMUFConfig)
+    generation: GenerationConfig = field(default=GenerationConfig)
+    eval_lm: EvalLMConfig = field(default=EvalLMConfig)
+    interactive: InteractiveConfig = field(default=InteractiveConfig)
     model: Any = MISSING
     task: Any = None
     criterion: Any = None
@@ -1144,4 +1169,4 @@ class FairseqConfig(FairseqDataclass):
     scoring: Any = None
     bpe: Any = None
     tokenizer: Any = None
-    ema: EMAConfig = EMAConfig()
+    ema: EMAConfig = field(default=EMAConfig)

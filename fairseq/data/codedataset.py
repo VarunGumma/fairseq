@@ -377,7 +377,7 @@ class CodeDataset(FairseqDataset):
                 quantizers_path = self.config.get_f0_vq_naive_quantizer(
                     self.log_f0, self.normalize_f0_mean, self.normalize_f0_std
                 )
-                quantizers = torch.load(quantizers_path)
+                quantizers = torch.load(quantizers_path, weights_only=False)
                 n_units = self.config.f0_vq_n_units
                 self._f0_quantizer = torch.from_numpy(quantizers[n_units])
             else:

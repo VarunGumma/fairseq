@@ -20,6 +20,9 @@ class FairseqDropout(nn.Module):
         self.module_name = module_name
         self.apply_during_inference = False
 
+    def extra_repr(self):
+        return f"p={self.p}"
+
     def forward(self, x, inplace: bool = False):
         if self.p > 0 and (self.training or self.apply_during_inference):
             return F.dropout(x, p=self.p, training=True, inplace=inplace)
@@ -31,7 +34,7 @@ class FairseqDropout(nn.Module):
         name: str,
         retain_dropout: bool = False,
         retain_dropout_modules: Optional[List[str]] = None,
-        **kwargs
+        **kwargs,
     ):
         if retain_dropout:
             if retain_dropout_modules is not None and self.module_name is None:

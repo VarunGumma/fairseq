@@ -122,7 +122,7 @@ class TokenBlockDataset(FairseqDataset):
                 [
                     np.arange(len(sizes)),  # starting index in dataset
                     np.zeros(
-                        len(sizes), dtype=np.compat.long
+                        len(sizes), dtype=np.int64
                     ),  # starting offset within starting index
                     np.arange(len(sizes)),  # ending index in dataset
                 ],

@@ -11,9 +11,18 @@ from torch import Tensor
 
 from fairseq import utils
 from fairseq.models.transformer import TransformerConfig
-from fairseq.modules import LayerNorm, MultiheadAttention
 from fairseq.modules.fairseq_dropout import FairseqDropout
 from fairseq.modules.quant_noise import quant_noise
+from fairseq.modules import (
+    LayerNorm,
+    RMSNorm,
+    GLU,
+    MultiheadAttention,
+    FastMultiheadAttention,
+    FastGroupedQueryAttention,
+)
+
+# BUG: This module does not support `scale_attn`, `scale_heads`, `scale_fc`, `scale_resids` anymore
 
 
 class TransformerEncoderLayerBase(nn.Module):
@@ -38,44 +47,53 @@ class TransformerEncoderLayerBase(nn.Module):
         self.embed_dim = cfg.encoder.embed_dim
         self.quant_noise = cfg.quant_noise.pq
         self.quant_noise_block_size = cfg.quant_noise.pq_block_size
+        self.attn_implementation = getattr(cfg, "attn_implementation", "fairseq")
         self.self_attn = self.build_self_attention(self.embed_dim, cfg)
-        self.self_attn_layer_norm = LayerNorm(self.embed_dim, export=cfg.export)
+        self.self_attn_layer_norm = self.build_normalization(
+            self.embed_dim, rms=cfg.encoder.use_rmsnorm
+        )
+
         self.dropout_module = FairseqDropout(
             cfg.dropout, module_name=self.__class__.__name__
         )
-        self.activation_fn = utils.get_activation_fn(activation=cfg.activation_fn)
-        activation_dropout_p = cfg.activation_dropout
-        if activation_dropout_p == 0:
-            # for backwards compatibility with models that use cfg.relu_dropout
-            activation_dropout_p = cfg.relu_dropout or 0
         self.activation_dropout_module = FairseqDropout(
-            float(activation_dropout_p), module_name=self.__class__.__name__
+            float(cfg.activation_dropout), module_name=self.__class__.__name__
         )
         self.normalize_before = cfg.encoder.normalize_before
-        self.fc1 = self.build_fc1(
-            self.embed_dim,
-            cfg.encoder.ffn_embed_dim,
-            self.quant_noise,
-            self.quant_noise_block_size,
-        )
-        self.fc2 = self.build_fc2(
-            cfg.encoder.ffn_embed_dim,
-            self.embed_dim,
-            self.quant_noise,
-            self.quant_noise_block_size,
-        )
+        self.use_glu = getattr(cfg.encoder, "use_glu", False)
+        self.activation_fn = utils.get_activation_fn(activation=cfg.activation_fn)
 
-        self.final_layer_norm = LayerNorm(self.embed_dim, export=cfg.export)
+        self.glu = None
+        if self.use_glu:
+            self.glu = self.build_glu(
+                self.embed_dim, cfg.encoder.ffn_embed_dim, self.activation_fn
+            )
+        else:
+            self.fc1 = self.build_fc1(
+                self.embed_dim,
+                cfg.encoder.ffn_embed_dim,
+                self.quant_noise,
+                self.quant_noise_block_size,
+            )
+            self.fc2 = self.build_fc2(
+                cfg.encoder.ffn_embed_dim,
+                self.embed_dim,
+                self.quant_noise,
+                self.quant_noise_block_size,
+            )
+
+        self.final_layer_norm = self.build_normalization(
+            self.embed_dim, rms=cfg.encoder.use_rmsnorm
+        )
 
     def build_fc1(self, input_dim, output_dim, q_noise, qn_block_size):
-        return quant_noise(
-            nn.Linear(input_dim, output_dim), p=q_noise, block_size=qn_block_size
-        )
+        return quant_noise(nn.Linear(input_dim, output_dim), q_noise, qn_block_size)
 
     def build_fc2(self, input_dim, output_dim, q_noise, qn_block_size):
-        return quant_noise(
-            nn.Linear(input_dim, output_dim), p=q_noise, block_size=qn_block_size
-        )
+        return quant_noise(nn.Linear(input_dim, output_dim), q_noise, qn_block_size)
+
+    def build_glu(self, input_dim, intermediate_dim, activation_fn, bias=False):
+        return GLU(input_dim, intermediate_dim, activation_fn=activation_fn, bias=bias)
 
     def _get_fc_rank(self, remove_num: int) -> List[int]:
         f1_filter_param = []
@@ -133,15 +151,47 @@ class TransformerEncoderLayerBase(nn.Module):
         self.fc2.bias = torch.nn.Parameter(new_fc2_bias)
 
     def build_self_attention(self, embed_dim, cfg):
-        return MultiheadAttention(
-            embed_dim,
-            cfg.encoder.attention_heads,
-            dropout=cfg.attention_dropout,
-            self_attention=True,
-            q_noise=self.quant_noise,
-            qn_block_size=self.quant_noise_block_size,
-            xformers_att_config=cfg.encoder.xformers_att_config,
-        )
+        is_fused = self.attn_implementation.endswith("fused")
+
+        if (
+            self.attn_implementation.startswith("fast_gqa")
+            and getattr(cfg.encoder, "kv_attention_heads", None) is not None
+        ):
+            return FastGroupedQueryAttention(
+                embed_dim,
+                cfg.encoder.attention_heads,
+                cfg.encoder.kv_attention_heads,
+                dropout=cfg.attention_dropout,
+                self_attention=True,
+                fused_qkv=is_fused,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+                rope_args=getattr(cfg, "rope_args", None),
+            )
+        elif self.attn_implementation.startswith("fast"):
+            return FastMultiheadAttention(
+                embed_dim,
+                cfg.encoder.attention_heads,
+                dropout=cfg.attention_dropout,
+                self_attention=True,
+                fused_qkv=is_fused,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+                rope_args=getattr(cfg, "rope_args", None),
+            )
+        else:
+            return MultiheadAttention(
+                embed_dim,
+                cfg.encoder.attention_heads,
+                dropout=cfg.attention_dropout,
+                self_attention=True,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+                xformers_att_config=cfg.encoder.xformers_att_config,
+            )
+
+    def build_normalization(self, dim, rms=False):
+        return LayerNorm(dim, export=self.cfg.export) if not rms else RMSNorm(dim)
 
     def residual_connection(self, x, residual):
         return residual + x
@@ -165,6 +215,7 @@ class TransformerEncoderLayerBase(nn.Module):
         x,
         encoder_padding_mask: Optional[Tensor],
         attn_mask: Optional[Tensor] = None,
+        self_attn_mask: Optional[Tensor] = None,
     ):
         """
         Args:
@@ -177,6 +228,8 @@ class TransformerEncoderLayerBase(nn.Module):
                 `attn_mask[tgt_i, src_j] = 1` means that when calculating the
                 embedding for `tgt_i`, we exclude (mask out) `src_j`. This is
                 useful for strided self-attention.
+            self_attn_mask (Tensor): tensor of shape broadcastable to `(
+                batch * attn_heads, tgt_len, src_len)`, as an additional mask.
 
         Returns:
             encoded output of shape `(seq_len, batch, embed_dim)`
@@ -190,10 +243,15 @@ class TransformerEncoderLayerBase(nn.Module):
             attn_mask = attn_mask.masked_fill(
                 attn_mask.to(torch.bool), -1e8 if x.dtype == torch.float32 else -1e4
             )
+            if self_attn_mask is not None:
+                attn_mask += self_attn_mask
+        elif self_attn_mask is not None:
+            attn_mask = self_attn_mask
 
         residual = x
         if self.normalize_before:
             x = self.self_attn_layer_norm(x)
+
         x, _ = self.self_attn(
             query=x,
             key=x,
@@ -210,14 +268,17 @@ class TransformerEncoderLayerBase(nn.Module):
         residual = x
         if self.normalize_before:
             x = self.final_layer_norm(x)
-        x = self.activation_fn(self.fc1(x))
-        x = self.activation_dropout_module(x)
-        x = self.fc2(x)
+
+        if self.glu is not None:
+            x = self.glu(x)
+        else:
+            x = self.fc2(self.activation_dropout_module(self.activation_fn(self.fc1(x))))
 
         fc_result = x
 
         x = self.dropout_module(x)
         x = self.residual_connection(x, residual)
+
         if not self.normalize_before:
             x = self.final_layer_norm(x)
 
@@ -259,6 +320,7 @@ class TransformerDecoderLayerBase(nn.Module):
         self, cfg, no_encoder_attn=False, add_bias_kv=False, add_zero_attn=False
     ):
         super().__init__()
+        self.cfg = cfg
         self.embed_dim = cfg.decoder.embed_dim
         self.dropout_module = FairseqDropout(
             cfg.dropout, module_name=self.__class__.__name__
@@ -267,6 +329,7 @@ class TransformerDecoderLayerBase(nn.Module):
         self.quant_noise_block_size = cfg.quant_noise.pq_block_size
 
         self.cross_self_attention = cfg.cross_self_attention
+        self.attn_implementation = getattr(cfg, "attn_implementation", "fairseq")
 
         self.self_attn = self.build_self_attention(
             self.embed_dim,
@@ -274,71 +337,54 @@ class TransformerDecoderLayerBase(nn.Module):
             add_bias_kv=add_bias_kv,
             add_zero_attn=add_zero_attn,
         )
-        self.attn_ln = (
-            LayerNorm(self.embed_dim)
-            if utils.safe_getattr(cfg, "scale_attn", False)
-            else None
-        )
         self.nh = self.self_attn.num_heads
         self.head_dim = self.self_attn.head_dim
-        scale_heads = utils.safe_getattr(cfg, "scale_heads", False)
-        self.c_attn = (
-            nn.Parameter(torch.ones((self.nh,)), requires_grad=True)
-            if scale_heads
-            else None
-        )
 
-        self.activation_fn = utils.get_activation_fn(activation=cfg.activation_fn)
-        activation_dropout_p = cfg.activation_dropout
-        if activation_dropout_p == 0:
-            # for backwards compatibility with models that use cfg.relu_dropout
-            activation_dropout_p = cfg.relu_dropout or 0
         self.activation_dropout_module = FairseqDropout(
-            float(activation_dropout_p), module_name=self.__class__.__name__
+            float(cfg.activation_dropout), module_name=self.__class__.__name__
         )
         self.normalize_before = cfg.decoder.normalize_before
 
-        self.self_attn_layer_norm = LayerNorm(self.embed_dim, export=cfg.export)
+        self.self_attn_layer_norm = self.build_normalization(
+            self.embed_dim, rms=cfg.decoder.use_rmsnorm
+        )
 
         if no_encoder_attn:
             self.encoder_attn = None
             self.encoder_attn_layer_norm = None
         else:
             self.encoder_attn = self.build_encoder_attention(self.embed_dim, cfg)
-            self.encoder_attn_layer_norm = LayerNorm(self.embed_dim, export=cfg.export)
-
-        self.ffn_layernorm = (
-            LayerNorm(cfg.decoder.ffn_embed_dim)
-            if utils.safe_getattr(cfg, "scale_fc", False)
-            else None
-        )
-        self.w_resid = (
-            nn.Parameter(
-                torch.ones(
-                    self.embed_dim,
-                ),
-                requires_grad=True,
+            self.encoder_attn_layer_norm = self.build_normalization(
+                self.embed_dim, rms=cfg.decoder.use_rmsnorm
             )
-            if utils.safe_getattr(cfg, "scale_resids", False)
-            else None
+
+        self.use_glu = getattr(cfg.decoder, "use_glu", False)
+        self.activation_fn = utils.get_activation_fn(activation=cfg.activation_fn)
+
+        self.glu = None
+        if self.use_glu:
+            self.glu = self.build_glu(
+                self.embed_dim, cfg.decoder.ffn_embed_dim, self.activation_fn
+            )
+        else:
+            self.fc1 = self.build_fc1(
+                self.embed_dim,
+                cfg.decoder.ffn_embed_dim,
+                self.quant_noise,
+                self.quant_noise_block_size,
+            )
+            self.fc2 = self.build_fc2(
+                cfg.decoder.ffn_embed_dim,
+                self.embed_dim,
+                self.quant_noise,
+                self.quant_noise_block_size,
+            )
+
+        self.final_layer_norm = self.build_normalization(
+            self.embed_dim, rms=cfg.decoder.use_rmsnorm
         )
 
-        self.fc1 = self.build_fc1(
-            self.embed_dim,
-            cfg.decoder.ffn_embed_dim,
-            self.quant_noise,
-            self.quant_noise_block_size,
-        )
-        self.fc2 = self.build_fc2(
-            cfg.decoder.ffn_embed_dim,
-            self.embed_dim,
-            self.quant_noise,
-            self.quant_noise_block_size,
-        )
-
-        self.final_layer_norm = LayerNorm(self.embed_dim, export=cfg.export)
         self.need_attn = True
-
         self.onnx_trace = False
 
     def build_fc1(self, input_dim, output_dim, q_noise, qn_block_size):
@@ -347,39 +393,97 @@ class TransformerDecoderLayerBase(nn.Module):
     def build_fc2(self, input_dim, output_dim, q_noise, qn_block_size):
         return quant_noise(nn.Linear(input_dim, output_dim), q_noise, qn_block_size)
 
+    def build_glu(self, input_dim, intermediate_dim, activation_fn, bias=False):
+        return GLU(input_dim, intermediate_dim, activation_fn=activation_fn, bias=bias)
+
     def build_self_attention(
         self, embed_dim, cfg, add_bias_kv=False, add_zero_attn=False
     ):
-        return MultiheadAttention(
-            embed_dim,
-            cfg.decoder.attention_heads,
-            dropout=cfg.attention_dropout,
-            add_bias_kv=add_bias_kv,
-            add_zero_attn=add_zero_attn,
-            self_attention=not cfg.cross_self_attention,
-            q_noise=self.quant_noise,
-            qn_block_size=self.quant_noise_block_size,
-            xformers_att_config=cfg.decoder.xformers_att_config,
-        )
+        is_fused = self.attn_implementation.endswith("fused")
+
+        if (
+            self.attn_implementation.startswith("fast_gqa")
+            and getattr(cfg.decoder, "kv_attention_heads", None) is not None
+        ):
+            return FastGroupedQueryAttention(
+                embed_dim,
+                cfg.decoder.attention_heads,
+                cfg.decoder.kv_attention_heads,
+                dropout=cfg.attention_dropout,
+                add_bias_kv=add_bias_kv,
+                add_zero_attn=add_zero_attn,
+                self_attention=not cfg.cross_self_attention,
+                is_decoder=True,
+                fused_qkv=is_fused,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+                rope_args=getattr(cfg, "rope_args", None),
+            )
+        elif self.attn_implementation.startswith("fast"):
+            return FastMultiheadAttention(
+                embed_dim,
+                cfg.decoder.attention_heads,
+                dropout=cfg.attention_dropout,
+                add_bias_kv=add_bias_kv,
+                add_zero_attn=add_zero_attn,
+                self_attention=not cfg.cross_self_attention,
+                is_decoder=True,
+                fused_qkv=is_fused,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+                rope_args=getattr(cfg, "rope_args", None),
+            )
+        else:
+            return MultiheadAttention(
+                embed_dim,
+                cfg.decoder.attention_heads,
+                dropout=cfg.attention_dropout,
+                add_bias_kv=add_bias_kv,
+                add_zero_attn=add_zero_attn,
+                self_attention=not cfg.cross_self_attention,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+                xformers_att_config=cfg.decoder.xformers_att_config,
+            )
 
     def build_encoder_attention(self, embed_dim, cfg):
-        return MultiheadAttention(
-            embed_dim,
-            cfg.decoder.attention_heads,
-            kdim=cfg.encoder.embed_dim,
-            vdim=cfg.encoder.embed_dim,
-            dropout=cfg.attention_dropout,
-            encoder_decoder_attention=True,
-            q_noise=self.quant_noise,
-            qn_block_size=self.quant_noise_block_size,
-            xformers_att_config=cfg.encoder.xformers_att_config,
-        )
+        is_fused = self.attn_implementation.endswith("fused")
+        # GQA is not supported with encoder-decoder attention
+        # it only works for self-attention
+        if self.attn_implementation.startswith("fast"):
+            return FastMultiheadAttention(
+                embed_dim,
+                cfg.decoder.attention_heads,
+                kdim=cfg.encoder.embed_dim,
+                vdim=cfg.encoder.embed_dim,
+                dropout=cfg.attention_dropout,
+                encoder_decoder_attention=True,
+                is_decoder=True,
+                fused_qkv=is_fused,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+            )
+        else:
+            return MultiheadAttention(
+                embed_dim,
+                cfg.decoder.attention_heads,
+                kdim=cfg.encoder.embed_dim,
+                vdim=cfg.encoder.embed_dim,
+                dropout=cfg.attention_dropout,
+                encoder_decoder_attention=True,
+                q_noise=self.quant_noise,
+                qn_block_size=self.quant_noise_block_size,
+                xformers_att_config=cfg.encoder.xformers_att_config,
+            )
 
     def prepare_for_onnx_export_(self):
         self.onnx_trace = True
 
     def residual_connection(self, x, residual):
         return residual + x
+
+    def build_normalization(self, dim, rms=False):
+        return LayerNorm(dim, export=self.cfg.export) if not rms else RMSNorm(dim)
 
     def forward(
         self,
@@ -413,6 +517,7 @@ class TransformerDecoderLayerBase(nn.Module):
         residual = x
         if self.normalize_before:
             x = self.self_attn_layer_norm(x)
+
         if prev_self_attn_state is not None:
             prev_key, prev_value = prev_self_attn_state[:2]
             saved_state: Dict[str, Optional[Tensor]] = {
@@ -424,6 +529,7 @@ class TransformerDecoderLayerBase(nn.Module):
             assert incremental_state is not None
             self.self_attn._set_input_buffer(incremental_state, saved_state)
         _self_attn_input_buffer = self.self_attn._get_input_buffer(incremental_state)
+
         if self.cross_self_attention and not (
             incremental_state is not None
             and _self_attn_input_buffer is not None
@@ -457,13 +563,6 @@ class TransformerDecoderLayerBase(nn.Module):
             need_weights=False,
             attn_mask=self_attn_mask,
         )
-        if self.c_attn is not None:
-            tgt_len, bsz = x.size(0), x.size(1)
-            x = x.view(tgt_len, bsz, self.nh, self.head_dim)
-            x = torch.einsum("tbhd,h->tbhd", x, self.c_attn)
-            x = x.reshape(tgt_len, bsz, self.embed_dim)
-        if self.attn_ln is not None:
-            x = self.attn_ln(x)
         x = self.dropout_module(x)
         x = self.residual_connection(x, residual)
         if not self.normalize_before:
@@ -503,17 +602,17 @@ class TransformerDecoderLayerBase(nn.Module):
         if self.normalize_before:
             x = self.final_layer_norm(x)
 
-        x = self.activation_fn(self.fc1(x))
-        x = self.activation_dropout_module(x)
-        if self.ffn_layernorm is not None:
-            x = self.ffn_layernorm(x)
-        x = self.fc2(x)
+        if self.glu is not None:
+            x = self.glu(x)
+        else:
+            x = self.fc2(self.activation_dropout_module(self.activation_fn(self.fc1(x))))
+
         x = self.dropout_module(x)
-        if self.w_resid is not None:
-            residual = torch.mul(self.w_resid, residual)
         x = self.residual_connection(x, residual)
+
         if not self.normalize_before:
             x = self.final_layer_norm(x)
+
         if self.onnx_trace and incremental_state is not None:
             saved_state = self.self_attn._get_input_buffer(incremental_state)
             assert saved_state is not None

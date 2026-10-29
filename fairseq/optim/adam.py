@@ -29,6 +29,13 @@ class FairseqAdamConfig(FairseqDataclass):
     adam_eps: float = field(
         default=1e-8, metadata={"help": "epsilon for Adam optimizer"}
     )
+    adam_stable: bool = field(
+        default=False,
+        metadata={
+            "help": "use StableAdamW (Wortsman et al., 2023): per-tensor update clipping, "
+            "so --clip-norm is not needed"
+        },
+    )
     weight_decay: float = field(default=0.0, metadata={"help": "weight decay"})
     use_old_adam: bool = field(
         default=False, metadata={"help": "Use fairseq.optim.adam.Adam"}
@@ -53,17 +60,22 @@ class FairseqAdam(FairseqOptimizer):
     def __init__(self, cfg: FairseqAdamConfig, params):
         super().__init__(cfg)
         fused_adam_cls = get_fused_adam_class()
+        # apex / fairseq fused kernels are CUDA-only (not ROCm) and have no stable variant
         use_fused_adam = (
             not getattr(cfg, "use_old_adam", False)
+            and not cfg.adam_stable
             and fused_adam_cls is not None
             and torch.cuda.is_available()
+            and torch.version.hip is None
         )
         if getattr(cfg, "tpu", False):
             if self.cfg.fp16_adam_stats:
                 raise NotImplementedError("--fp16-adam-stats is only supported on GPU")
             # on TPUs we use the Adam defined here, since it
             # automatically casts gradients to FP32
-            self._optimizer = Adam(params, **self.optimizer_config)
+            self._optimizer = Adam(
+                params, stable=self.cfg.adam_stable, **self.optimizer_config
+            )
         elif use_fused_adam:
             logger.info("using FusedAdam")
             self._optimizer = fused_adam_cls(
@@ -74,7 +86,9 @@ class FairseqAdam(FairseqOptimizer):
                 raise NotImplementedError(
                     "--fp16-adam-stats is only supported with FusedAdamV1"
                 )
-            self._optimizer = Adam(params, **self.optimizer_config)
+            self._optimizer = Adam(
+                params, stable=self.cfg.adam_stable, **self.optimizer_config
+            )
 
     @property
     def optimizer_config(self):
@@ -142,10 +156,12 @@ class Adam(torch.optim.Optimizer):
         eps=1e-8,
         weight_decay=0,
         amsgrad=False,
+        stable=False,
     ):
         defaults = dict(
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, amsgrad=amsgrad
         )
+        self.stable = stable
         super(Adam, self).__init__(params, defaults)
 
     @property
@@ -231,7 +247,14 @@ class Adam(torch.optim.Optimizer):
                         p_data_fp32, alpha=-group["weight_decay"] * group["lr"]
                     )
 
-                p_data_fp32.addcdiv_(exp_avg, denom, value=-step_size)
+                if self.stable:
+                    # StableAdamW: scale the step by 1 / max(1, RMS(g^2 / v_hat)),
+                    # kept on-device to avoid a host sync per parameter
+                    v_hat = (exp_avg_sq / bias_correction2).clamp_(min=group["eps"] ** 2)
+                    rms = grad.pow(2).div_(v_hat).mean().sqrt_().clamp_(min=1.0)
+                    p_data_fp32.add_(exp_avg.div(denom).div_(rms), alpha=-step_size)
+                else:
+                    p_data_fp32.addcdiv_(exp_avg, denom, value=-step_size)
 
                 if p.data.dtype in {torch.float16, torch.bfloat16}:
                     p.data.copy_(p_data_fp32)

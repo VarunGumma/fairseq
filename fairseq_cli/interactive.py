@@ -26,6 +26,8 @@ from fairseq.dataclass.utils import convert_namespace_to_omegaconf
 from fairseq.token_generation_constraints import pack_constraints, unpack_constraints
 from fairseq_cli.generate import get_symbols_to_strip_from_output
 
+torch.backends.cuda.matmul.allow_tf32 = True
+
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
@@ -33,7 +35,6 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger("fairseq_cli.interactive")
-
 
 Batch = namedtuple("Batch", "ids src_tokens src_lengths constraints")
 Translation = namedtuple("Translation", "src_str hypos pos_scores alignments")
@@ -142,12 +143,13 @@ def main(cfg: FairseqConfig):
     # Load ensemble
     overrides = ast.literal_eval(cfg.common_eval.model_overrides)
     logger.info("loading model(s) from {}".format(cfg.common_eval.path))
-    models, _model_args = checkpoint_utils.load_model_ensemble(
+    models, _ = checkpoint_utils.load_model_ensemble(
         utils.split_paths(cfg.common_eval.path),
         arg_overrides=overrides,
         task=task,
         suffix=cfg.checkpoint.checkpoint_suffix,
-        strict=(cfg.checkpoint.checkpoint_shard_count == 1),
+        strict=(cfg.checkpoint.checkpoint_shard_count == 1)
+        and not cfg.checkpoint.load_checkpoint_liberally,
         num_shards=cfg.checkpoint.checkpoint_shard_count,
     )
 
@@ -155,15 +157,32 @@ def main(cfg: FairseqConfig):
     src_dict = task.source_dictionary
     tgt_dict = task.target_dictionary
 
+    compile_mode = getattr(cfg.common_eval, "torch_compile", None)
+
     # Optimize ensemble for generation
     for model in models:
         if model is None:
             continue
         if cfg.common.fp16:
-            model.half()
+            logger.info("Using fp16 for optimization")
+            model = model.half()
+        if cfg.common.bf16:
+            logger.info("Using bf16 for optimization")
+            model = model.to(torch.bfloat16)
         if use_cuda and not cfg.distributed_training.pipeline_model_parallel:
-            model.cuda()
+            logger.info("Using CUDA for inference")
+            model = model.cuda()
+
         model.prepare_for_inference_(cfg)
+
+        if compile_mode is not None:
+            # the sequence generator calls encoder.forward and decoder.forward directly
+            logger.info(f"Compiling encoder/decoder forward with {compile_mode}")
+            for module in (getattr(model, "encoder", None), model.decoder):
+                if module is not None:
+                    module.forward = torch.compile(module.forward, mode=compile_mode)
+
+        model.eval()
 
     # Initialize generator
     generator = task.build_generator(models, cfg.generation)
@@ -194,6 +213,8 @@ def main(cfg: FairseqConfig):
         task.max_positions(), *[model.max_positions() for model in models]
     )
 
+    logger.info("Max positions: {}".format(max_positions))
+
     if cfg.generation.constraints:
         logger.warning(
             "NOTE: Constrained decoding currently assumes a shared subword vocabulary."
@@ -204,6 +225,7 @@ def main(cfg: FairseqConfig):
     logger.info("NOTE: hypothesis and token scores are output in base 2")
     logger.info("Type the input sentence and press return:")
     start_id = 0
+
     for inputs in buffered_read(cfg.interactive.input, cfg.interactive.buffer_size):
         results = []
         for batch in make_batches(inputs, cfg, task, max_positions, encode_fn):
@@ -223,12 +245,14 @@ def main(cfg: FairseqConfig):
                     "src_lengths": src_lengths,
                 },
             }
+
             translate_start_time = time.time()
             translations = task.inference_step(
                 generator, models, sample, constraints=constraints
             )
             translate_time = time.time() - translate_start_time
             total_translate_time += translate_time
+
             list_constraints = [[] for _ in range(bsz)]
             if cfg.generation.constraints:
                 list_constraints = [unpack_constraints(c) for c in constraints]
@@ -264,7 +288,7 @@ def main(cfg: FairseqConfig):
 
             # Process top predictions
             for hypo in hypos[: min(len(hypos), cfg.generation.nbest)]:
-                hypo_tokens, hypo_str, alignment = utils.post_process_prediction(
+                _, hypo_str, alignment = utils.post_process_prediction(
                     hypo_tokens=hypo["tokens"].int().cpu(),
                     src_str=src_str,
                     alignment=hypo["alignment"],

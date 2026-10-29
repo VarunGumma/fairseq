@@ -15,6 +15,7 @@ from .downsampled_multihead_attention import DownsampledMultiHeadAttention
 from .dynamic_convolution import DynamicConv, DynamicConv1dTBC, DynamicConv_scripatable
 from .dynamic_crf_layer import DynamicCRF
 from .ema_module import EMAModuleConfig, EMAModule
+from .factorized_embedding import FactorizedEmbedding
 from .fairseq_dropout import FairseqDropout
 from .fp32_batch_norm import Fp32BatchNorm
 from .fp32_group_norm import Fp32GroupNorm
@@ -24,13 +25,17 @@ from .grad_multiply import GradMultiply
 from .gumbel_vector_quantizer import GumbelVectorQuantizer
 from .kmeans_vector_quantizer import KmeansVectorQuantizer
 from .layer_drop import LayerDropModuleList
+from .rms_norm import RMSNorm
 from .layer_norm import Fp32LayerNorm, LayerNorm
 from .learned_positional_embedding import LearnedPositionalEmbedding
 from .lightweight_convolution import LightweightConv, LightweightConv1dTBC
 from .linearized_convolution import LinearizedConvolution
 from .location_attention import LocationAttention
 from .lstm_cell_with_zoneout import LSTMCellWithZoneOut
+from .glu import GLU
 from .multihead_attention import MultiheadAttention
+from .fast_multihead_attention import FastMultiheadAttention
+from .fast_grouped_query_attention import FastGroupedQueryAttention
 from .positional_embedding import PositionalEmbedding
 from .same_pad import SamePad, SamePad2d
 from .scalar_bias import ScalarBias
@@ -47,6 +52,7 @@ from .espnet_multihead_attention import (
     RotaryPositionMultiHeadedAttention,
 )
 from .rotary_positional_embedding import RotaryPositionalEmbedding
+from .rotary_embedding import RotaryEmbedding
 from .positional_encoding import (
     RelPositionalEncoding,
 )
@@ -66,6 +72,9 @@ __all__ = [
     "DynamicCRF",
     "EMAModule",
     "EMAModuleConfig",
+    "FactorizedEmbedding",
+    "FastMultiheadAttention",
+    "FastGroupedQueryAttention",
     "FairseqDropout",
     "Fp32BatchNorm",
     "Fp32GroupNorm",
@@ -78,6 +87,7 @@ __all__ = [
     "KmeansVectorQuantizer",
     "LayerDropModuleList",
     "LayerNorm",
+    "RMSNorm",
     "LearnedPositionalEmbedding",
     "LightweightConv1dTBC",
     "LightweightConv",
@@ -101,6 +111,8 @@ __all__ = [
     "PositionalEmbedding",
     "RelPositionMultiHeadedAttention",
     "RelPositionalEncoding",
+    "RotaryEmbedding",
     "RotaryPositionalEmbedding",
     "RotaryPositionMultiHeadedAttention",
+    "GLU",
 ]

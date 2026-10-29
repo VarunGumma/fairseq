@@ -4,7 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch.nn.functional as F
 from fairseq import utils
@@ -17,13 +17,20 @@ from omegaconf import II
 @dataclass
 class CrossEntropyCriterionConfig(FairseqDataclass):
     sentence_avg: bool = II("optimization.sentence_avg")
+    length_normalize_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Length normalize loss to adjust for joint training with sentence and document-level data"
+        },
+    )
 
 
 @register_criterion("cross_entropy", dataclass=CrossEntropyCriterionConfig)
 class CrossEntropyCriterion(FairseqCriterion):
-    def __init__(self, task, sentence_avg):
+    def __init__(self, task, sentence_avg, length_normalize_loss=False):
         super().__init__(task)
         self.sentence_avg = sentence_avg
+        self.length_normalize_loss = length_normalize_loss
 
     def forward(self, model, sample, reduce=True):
         """Compute the loss for the given sample.
@@ -49,13 +56,15 @@ class CrossEntropyCriterion(FairseqCriterion):
     def compute_loss(self, model, net_output, sample, reduce=True):
         lprobs = model.get_normalized_probs(net_output, log_probs=True)
         lprobs = lprobs.view(-1, lprobs.size(-1))
-        target = model.get_targets(sample, net_output).view(-1)
+        target = model.get_targets(sample, net_output)
         loss = F.nll_loss(
             lprobs,
-            target,
+            target.view(-1),
             ignore_index=self.padding_idx,
-            reduction="sum" if reduce else "none",
+            reduction="sum" if reduce and not self.length_normalize_loss else "none",
         )
+        if self.length_normalize_loss:
+            loss = length_normalize(loss, target, self.padding_idx, reduce)
         return loss, loss
 
     @staticmethod
@@ -89,3 +98,11 @@ class CrossEntropyCriterion(FairseqCriterion):
         to True will improves distributed training speed.
         """
         return True
+
+
+def length_normalize(token_loss, target, padding_idx, reduce=True):
+    """Sum per-token losses per sentence and divide by the sentence length."""
+    target = target.view(target.size(0), -1)
+    lengths = target.ne(padding_idx).sum(dim=1).clamp(min=1)
+    loss = token_loss.view_as(target).sum(dim=1) / lengths
+    return loss.sum() if reduce else loss

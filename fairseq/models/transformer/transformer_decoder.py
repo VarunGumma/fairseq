@@ -20,10 +20,11 @@ from fairseq.modules import (
     FairseqDropout,
     LayerDropModuleList,
     LayerNorm,
+    RMSNorm,
     PositionalEmbedding,
-    SinusoidalPositionalEmbedding,
     transformer_layer,
 )
+
 from fairseq.modules.checkpoint_activations import checkpoint_wrapper
 from fairseq.modules.quant_noise import quant_noise as apply_quant_noise_
 
@@ -104,27 +105,40 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
             if not cfg.no_token_positional_embeddings
             else None
         )
-        if cfg.layernorm_embedding:
-            self.layernorm_embedding = LayerNorm(embed_dim, export=cfg.export)
-        else:
-            self.layernorm_embedding = None
+        self.layernorm_embedding = (
+            self.build_normalization(self.embed_dim, rms=cfg.decoder.use_rmsnorm)
+            if cfg.layernorm_embedding
+            else None
+        )
 
         self.cross_self_attention = cfg.cross_self_attention
+        self.recurrent_stacking = cfg.decoder.recurrent_stacking
 
-        if self.decoder_layerdrop > 0.0:
-            self.layers = LayerDropModuleList(p=self.decoder_layerdrop)
-        else:
-            self.layers = nn.ModuleList([])
-        self.layers.extend(
-            [
-                self.build_decoder_layer(cfg, no_encoder_attn)
-                for _ in range(cfg.decoder.layers)
-            ]
+        self.layers = (
+            LayerDropModuleList(p=self.decoder_layerdrop)
+            if self.decoder_layerdrop > 0.0
+            else nn.ModuleList([])
         )
+
+        if self.recurrent_stacking is not None:
+            self.layers.extend(
+                [self.build_decoder_layer(cfg, no_encoder_attn)]
+                * self.recurrent_stacking
+            )
+        else:
+            self.layers.extend(
+                [
+                    self.build_decoder_layer(cfg, no_encoder_attn)
+                    for _ in range(cfg.decoder.layers)
+                ]
+            )
+
         self.num_layers = len(self.layers)
 
         if cfg.decoder.normalize_before and not cfg.no_decoder_final_norm:
-            self.layer_norm = LayerNorm(embed_dim, export=cfg.export)
+            self.layer_norm = self.build_normalization(
+                self.embed_dim, rms=cfg.decoder.use_rmsnorm
+            )
         else:
             self.layer_norm = None
 
@@ -134,10 +148,20 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
             else None
         )
 
+        if getattr(cfg, "alibi_args", None) is not None:
+            self.alibi = utils.alibi(
+                cfg.decoder.attention_heads, self.max_target_positions
+            )
+        else:
+            self.alibi = None
+
         self.adaptive_softmax = None
         self.output_projection = output_projection
         if self.output_projection is None:
             self.build_output_projection(cfg, dictionary, embed_tokens)
+
+    def build_normalization(self, dim, rms=False):
+        return LayerNorm(dim, export=self.cfg.export) if not rms else RMSNorm(dim)
 
     def build_output_projection(self, cfg, dictionary, embed_tokens):
         if cfg.adaptive_softmax_cutoff is not None:
@@ -164,6 +188,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
             nn.init.normal_(
                 self.output_projection.weight, mean=0, std=self.output_embed_dim**-0.5
             )
+
         num_base_layers = cfg.base_layers
         for i in range(num_base_layers):
             self.layers.insert(
@@ -305,6 +330,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         # Prevent torchscript exporting issue for dynamic quant embedding
         prev_output_tokens = prev_output_tokens.contiguous()
         # embed tokens and positions
+
         x = self.embed_scale * self.embed_tokens(prev_output_tokens)
 
         if self.quant_noise is not None:
@@ -324,6 +350,12 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         # B x T x C -> T x B x C
         x = x.transpose(0, 1)
 
+        self_attn_mask: Optional[Tensor] = None
+        if incremental_state is None and not full_context_alignment:
+            self_attn_mask = self.buffered_future_mask(x)
+        elif self.alibi is not None and incremental_state is not None:
+            self_attn_mask = self._bias_attn_mask(x, incremental_state)
+
         self_attn_padding_mask: Optional[Tensor] = None
         if self.cross_self_attention or prev_output_tokens.eq(self.padding_idx).any():
             self_attn_padding_mask = prev_output_tokens.eq(self.padding_idx)
@@ -331,12 +363,8 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         # decoder layers
         attn: Optional[Tensor] = None
         inner_states: List[Optional[Tensor]] = [x]
-        for idx, layer in enumerate(self.layers):
-            if incremental_state is None and not full_context_alignment:
-                self_attn_mask = self.buffered_future_mask(x)
-            else:
-                self_attn_mask = None
 
+        for idx, layer in enumerate(self.layers):
             x, layer_attn, _ = layer(
                 x,
                 enc,
@@ -347,6 +375,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
                 need_attn=bool((idx == alignment_layer)),
                 need_head_weights=bool((idx == alignment_layer)),
             )
+
             inner_states.append(x)
             if layer_attn is not None and idx == alignment_layer:
                 attn = layer_attn.float().to(x)
@@ -371,17 +400,30 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
 
     def output_layer(self, features):
         """Project features to the vocabulary size."""
-        if self.adaptive_softmax is None:
-            # project back to size of vocabulary
-            return self.output_projection(features)
-        else:
-            return features
+        return (
+            self.output_projection(features)
+            if self.adaptive_softmax is None
+            else features
+        )
 
     def max_positions(self):
         """Maximum output length supported by the decoder."""
         if self.embed_positions is None:
             return self.max_target_positions
         return min(self.max_target_positions, self.embed_positions.max_positions)
+
+    def _bias_attn_mask(self, x, incremental_state):
+        saved_state = self.layers[0].self_attn._get_input_buffer(incremental_state)
+
+        if saved_state is None or ("prev_key" not in saved_state):
+            return None
+
+        src_len = saved_state["prev_key"].shape[2]
+
+        # keep the table on the right device instead of copying it every step
+        self.alibi = self.alibi.to(x.device)
+        # (bsz * heads, 1, src_len + 1)
+        return self.alibi[:, src_len, : src_len + 1].unsqueeze(1).repeat(x.size(1), 1, 1)
 
     def buffered_future_mask(self, tensor):
         dim = tensor.size(0)
@@ -395,7 +437,12 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
                 utils.fill_with_neg_inf(torch.zeros([dim, dim])), 1
             )
         self._future_mask = self._future_mask.to(tensor)
-        return self._future_mask[:dim, :dim]
+        mask = self._future_mask[:dim, :dim]
+        if self.alibi is not None:
+            # (bsz * heads, tgt_len, tgt_len)
+            alibi = self.alibi[:, :dim, :dim].to(mask)
+            mask = (mask.unsqueeze(0) + alibi).repeat(tensor.size(1), 1, 1)
+        return mask
 
     def upgrade_state_dict_named(self, state_dict, name):
         """Upgrade a (possibly old) state dict for new versions of fairseq."""
@@ -422,9 +469,9 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
                 for m in ("weight", "bias"):
                     k = "{}.layers.{}.layer_norms.{}.{}".format(name, i, old, m)
                     if k in state_dict:
-                        state_dict[
-                            "{}.layers.{}.{}.{}".format(name, i, new, m)
-                        ] = state_dict[k]
+                        state_dict["{}.layers.{}.{}.{}".format(name, i, new, m)] = (
+                            state_dict[k]
+                        )
                         del state_dict[k]
 
         version_key = "{}.version".format(name)

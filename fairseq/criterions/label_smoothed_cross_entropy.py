@@ -10,6 +10,7 @@ import torch
 from fairseq import utils
 from fairseq.logging import metrics
 from fairseq.criterions import FairseqCriterion, register_criterion
+from fairseq.criterions.cross_entropy import length_normalize
 from fairseq.dataclass import FairseqDataclass
 from omegaconf import II
 
@@ -27,6 +28,12 @@ class LabelSmoothedCrossEntropyCriterionConfig(FairseqDataclass):
     ignore_prefix_size: int = field(
         default=0,
         metadata={"help": "Ignore first N tokens"},
+    )
+    length_normalize_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Length normalize loss to adjust for joint training with sentence and document-level data"
+        },
     )
     sentence_avg: bool = II("optimization.sentence_avg")
 
@@ -62,10 +69,12 @@ class LabelSmoothedCrossEntropyCriterion(FairseqCriterion):
         label_smoothing,
         ignore_prefix_size=0,
         report_accuracy=False,
+        length_normalize_loss=False,
     ):
         super().__init__(task)
         self.sentence_avg = sentence_avg
         self.eps = label_smoothing
+        self.length_normalize_loss = length_normalize_loss
         self.ignore_prefix_size = ignore_prefix_size
         self.report_accuracy = report_accuracy
 
@@ -111,8 +120,12 @@ class LabelSmoothedCrossEntropyCriterion(FairseqCriterion):
             target,
             self.eps,
             ignore_index=self.padding_idx,
-            reduce=reduce,
+            reduce=reduce and not self.length_normalize_loss,
         )
+        if self.length_normalize_loss:
+            target = target.view(sample["target"].size(0), -1)
+            loss = length_normalize(loss, target, self.padding_idx, reduce)
+            nll_loss = length_normalize(nll_loss, target, self.padding_idx, reduce)
         return loss, nll_loss
 
     def compute_accuracy(self, model, net_output, sample):

@@ -53,6 +53,7 @@ class Trainer(object):
 
         self.cfg = cfg
         self.task = task
+        self.teacher_model = None
 
         # catalog shared parameters
         shared_params = _catalog_shared_params(model)
@@ -143,7 +144,9 @@ class Trainer(object):
 
         # TODO(myleott): support tpu
         if self.cuda and self.data_parallel_world_size > 1:
-            self._grad_norm_buf = torch.cuda.DoubleTensor(self.data_parallel_world_size)
+            self._grad_norm_buf = torch.DoubleTensor(
+                self.data_parallel_world_size
+            ).cuda()
         else:
             self._grad_norm_buf = None
 
@@ -285,6 +288,11 @@ class Trainer(object):
         if self._lr_scheduler is None:
             self._build_optimizer()  # this will initialize self._lr_scheduler
         return self._lr_scheduler
+
+    def assign_teacher_model(self, teacher_model):
+        """Teacher for knowledge distillation; passed to task.train_step/valid_step."""
+        self.teacher_model = teacher_model
+        self.teacher_model.eval()
 
     def _build_optimizer(self):
 
@@ -583,7 +591,9 @@ class Trainer(object):
                     logger.info(self.model)
 
                 self.model.load_state_dict(
-                    state["model"], strict=True, model_cfg=self.cfg.model
+                    state["model"],
+                    strict=not self.cfg.checkpoint.load_checkpoint_liberally,
+                    model_cfg=self.cfg.model,
                 )
                 # save memory for later steps
                 del state["model"]
@@ -809,6 +819,8 @@ class Trainer(object):
         extra_kwargs = {}
         if self.cfg.ema.store_ema and getattr(self.task, "uses_ema", False):
             extra_kwargs["ema_model"] = self.ema.get_model()
+        if self.teacher_model is not None:
+            extra_kwargs["teacher_model"] = self.teacher_model
 
         has_oom = False
 
@@ -1141,6 +1153,8 @@ class Trainer(object):
         extra_kwargs = {}
         if self.cfg.ema.store_ema and getattr(self.task, "uses_ema", False):
             extra_kwargs["ema_model"] = self.ema.get_model()
+        if self.teacher_model is not None:
+            extra_kwargs["teacher_model"] = self.teacher_model
 
         with torch.no_grad():
             self.model.eval()

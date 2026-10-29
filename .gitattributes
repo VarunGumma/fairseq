@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.bat -text
+*.png binary
+*.gif binary
+*.flac binary
+*.npy binary

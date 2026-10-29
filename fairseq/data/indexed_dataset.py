@@ -406,14 +406,10 @@ class MMapIndexedDataset(torch.utils.data.Dataset):
 
                 @staticmethod
                 def _get_pointers(sizes):
-                    dtype_size = dtype().itemsize
-                    address = 0
-                    pointers = []
-
-                    for size in sizes:
-                        pointers.append(address)
-                        address += size * dtype_size
-
+                    # int64 throughout: offsets overflow int32 for corpora > 2GB
+                    sizes = np.asarray(sizes, dtype=np.int64)
+                    pointers = np.zeros_like(sizes)
+                    np.cumsum(sizes[:-1] * dtype().itemsize, out=pointers[1:])
                     return pointers
 
                 def write(self, sizes):

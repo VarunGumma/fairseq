@@ -11,6 +11,7 @@ import importlib
 import logging
 import os
 import sys
+import math
 import warnings
 from itertools import accumulate
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional
@@ -36,6 +37,7 @@ except ImportError:
 
 
 logger = logging.getLogger(__name__)
+warnings.filterwarnings("ignore")
 
 
 MANIFOLD_PATH_SEP = "|"
@@ -568,6 +570,8 @@ def get_activation_fn(activation: str) -> Callable:
         return lambda x: x
     elif activation == "swish":
         return torch.nn.SiLU
+    elif activation == "silu":
+        return F.silu
     else:
         raise RuntimeError("--activation-fn {} not supported".format(activation))
 
@@ -580,6 +584,8 @@ def get_available_activation_fns() -> List:
         "gelu_accurate",
         "tanh",
         "linear",
+        "silu",
+        "relu_squared",
     ]
 
 
@@ -949,3 +955,37 @@ def hotreload_function(name=None):
         return func_wrapper
 
     return hotreload_decorator
+
+
+def get_alibi_slopes(n):
+    def _get_slopes_power_of_2(n):
+        start = 2 ** (-(2 ** -(math.log2(n) - 3)))
+        ratio = start
+        return [start * ratio**i for i in range(n)]
+
+    if math.log2(n).is_integer():
+        return _get_slopes_power_of_2(
+            n
+        )  # In the paper, we only train models that have 2^a heads for some a. This function has
+    else:  # some good properties that only occur when the input is a power of 2. To maintain that even
+        closest_power_of_2 = 2 ** math.floor(
+            math.log2(n)
+        )  # when the number of heads is not a power of 2, we use this workaround.
+        return (
+            _get_slopes_power_of_2(closest_power_of_2)
+            + get_alibi_slopes(2 * closest_power_of_2)[0::2][: n - closest_power_of_2]
+        )
+
+
+def alibi(attn_heads, maxpos, asymmetrical=False):
+    context_position = torch.arange(maxpos)[:, None]
+    memory_position = torch.arange(maxpos)[None, :]
+    relative_position = torch.abs(memory_position - context_position).float()
+
+    if asymmetrical:
+        relative_position -= 0.5 * torch.triu(torch.ones(maxpos, maxpos), diagonal=1)
+
+    relative_position = relative_position.unsqueeze(0).expand(attn_heads, -1, -1)
+
+    slopes = torch.Tensor(get_alibi_slopes(attn_heads)).unsqueeze(1).unsqueeze(1) * -1.0
+    return slopes * relative_position

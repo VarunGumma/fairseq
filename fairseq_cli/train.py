@@ -6,13 +6,17 @@
 """
 Train a new model on one or across multiple GPUs.
 """
-
+import torch
 import argparse
 import logging
 import math
 import os
 import sys
+import json
+from omegaconf import OmegaConf
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+torch.backends.cuda.matmul.allow_tf32 = True
 
 # We need to setup root logger before importing any fairseq libraries.
 logging.basicConfig(
@@ -24,7 +28,6 @@ logging.basicConfig(
 logger = logging.getLogger("fairseq_cli.train")
 
 import numpy as np
-import torch
 from omegaconf import DictConfig, OmegaConf
 
 from fairseq import checkpoint_utils, options, quantization_utils, tasks, utils
@@ -39,6 +42,91 @@ from fairseq.file_io import PathManager
 from fairseq.logging import meters, metrics, progress_bar
 from fairseq.model_parallel.megatron_trainer import MegatronTrainer
 from fairseq.trainer import Trainer
+from fairseq.checkpoint_utils import load_model_ensemble
+from fairseq.modules.lora import LoRAEmbedding, LoRALayer, LoRALinear
+
+
+def mark_only_lora_as_trainable(model, bias="none") -> None:
+    for n, p in model.named_parameters():
+        p.requires_grad = "lora_" in n
+        # logger.info(f"Setting {n} to {'trainable' if p.requires_grad else 'frozen'}")
+    if bias == "none":
+        return
+    elif bias == "all":
+        for n, p in model.named_parameters():
+            if "bias" in n:
+                p.requires_grad = True
+    elif bias == "lora_only":
+        for m in model.modules():
+            if isinstance(m, LoRALayer) and hasattr(m, "bias") and m.bias is not None:
+                m.bias.requires_grad = True
+    else:
+        raise NotImplementedError
+
+
+def replace_with_lora(
+    model, lora_modules, lora_params, parent_module_name=None
+) -> None:
+    """
+    Replace all nn.Linear layers in the model with fairseq.modules.lora.Linear layers.
+
+    Args:
+    - model: The original model to be modified.
+    - lora_modules: A list of module names that should be replaced with fairseq.modules.lora.Linear layers.
+    - lora_params: A dictionary containing parameters for the fairseq.modules.lora.Linear layer.
+    - parent_module_name: The name of the parent module. Used for recursive calls.
+    """
+    for name, module in model.named_children():
+        full_module_name = (
+            f"{parent_module_name}.{name}" if (parent_module_name is not None) else name
+        )
+
+        if isinstance(module, torch.nn.Linear) and any(
+            [m in full_module_name for m in lora_modules]
+        ):
+
+            new_module = LoRALinear(
+                module.in_features, module.out_features, **lora_params
+            )
+
+            # do this after the initialization always
+            if module.weight is not None:
+                with torch.no_grad():
+                    new_module.weight.data = module.weight.data
+                    if module.bias is not None:
+                        new_module.bias.data = module.bias.data
+
+            # logger.info(f"Replacing {full_module_name} with LoRALinear")
+            setattr(model, name, new_module)
+
+        elif isinstance(module, torch.nn.Embedding) and any(
+            [m in full_module_name for m in lora_modules]
+        ):
+            new_module = LoRAEmbedding(
+                num_embeddings=module.num_embeddings,
+                embedding_dim=module.embedding_dim,
+                scale_grad_by_freq=module.scale_grad_by_freq,
+                padding_idx=module.padding_idx,
+                max_norm=module.max_norm,
+                norm_type=module.norm_type,
+                sparse=module.sparse,
+                **lora_params,
+            )
+
+            if module.weight is not None:
+                with torch.no_grad():
+                    new_module.weight.data = module.weight.data
+
+            # logger.info(f" | > Replacing {full_module_name} with LoRAEmbedding")
+            setattr(model, name, new_module)
+
+        else:
+            replace_with_lora(
+                module,
+                lora_modules=lora_modules,
+                lora_params=lora_params,
+                parent_module_name=full_module_name,
+            )
 
 
 def main(cfg: FairseqConfig) -> None:
@@ -73,6 +161,10 @@ def main(cfg: FairseqConfig) -> None:
     # Print args
     logger.info(cfg)
 
+    os.makedirs(cfg.checkpoint.save_dir, exist_ok=True)
+    with open(os.path.join(cfg.checkpoint.save_dir, "config.json"), "w") as f:
+        json.dump(str(cfg), f)
+
     if cfg.checkpoint.write_checkpoints_asynchronously:
         try:
             import iopath  # noqa: F401
@@ -88,17 +180,82 @@ def main(cfg: FairseqConfig) -> None:
 
     assert cfg.criterion, "Please specify criterion to train a model"
 
+    # build teacher model here
+    if (cfg.task._name == "seq2seq_lm_distillation") and (
+        cfg.criterion._name == "lm_distillation_loss"
+    ):
+        logging.info("Building teacher model")
+
+        teacher_model = load_model_ensemble(
+            [cfg.task.teacher_checkpoint_path], task=task
+        )[0][0]
+
+        use_cuda = (
+            torch.cuda.is_available()
+            and not cfg.common.cpu
+            and not cfg.distributed_training.pipeline_model_parallel
+        )
+
+        if use_cuda:
+            teacher_model = teacher_model.cuda()
+        if cfg.common.fp16:
+            teacher_model = teacher_model.half()
+
+        logger.info(
+            "loaded teacher {} from {} in fp{}".format(
+                teacher_model.__class__.__name__,
+                cfg.task.teacher_checkpoint_path,
+                16 if cfg.common.fp16 else 32,
+            )
+        )
+
+        logger.info(teacher_model)
+
+        logger.info(
+            "num. teacher params: {:,} ".format(
+                sum(p.numel() for p in teacher_model.parameters() if p.requires_grad)
+            )
+        )
+
     # Build model and criterion
     if cfg.distributed_training.ddp_backend == "fully_sharded":
         with fsdp_enable_wrap(cfg.distributed_training):
             model = fsdp_wrap(task.build_model(cfg.model))
     else:
         model = task.build_model(cfg.model)
+
     criterion = task.build_criterion(cfg.criterion)
+
+    ### EXPERIMENTAL :: NOT TO BE USED UNTIL TESTED ###
+    if getattr(cfg.model, "lora_args", False):
+        logging.info("adding LoRA modules to model")
+        lora_config = json.loads(cfg.model.lora_args)
+        lora_params = {
+            "r": lora_config.get("r", 0),
+            "alpha": lora_config.get("alpha", 1),
+            "dropout": lora_config.get("dropout", 0.0),
+            "rank_scaled": lora_config.get("rank_scaled", False),
+        }
+
+        lora_modules = set(lora_config.get("target_modules", "").split(","))
+        # assert there are target modules specified for LoRA
+        assert lora_modules != {""}, "No target modules specified for LoRA"
+        lora_bias = lora_config.get("bias", "none")
+        replace_with_lora(model, lora_modules, lora_params)
+        mark_only_lora_as_trainable(model, lora_bias)
+    ### EXPERIMENTAL :: NOT TO BE USED UNTIL TESTED ###
+
     logger.info(model)
     logger.info("task: {}".format(task.__class__.__name__))
     logger.info("model: {}".format(model.__class__.__name__))
     logger.info("criterion: {}".format(criterion.__class__.__name__))
+
+    logger.info(
+        "num. trainable model params: {:,} ".format(
+            sum(p.numel() for p in model.parameters() if p.requires_grad)
+        )
+    )
+
     logger.info(
         "num. shared model params: {:,} (num. trained: {:,})".format(
             sum(
@@ -144,10 +301,20 @@ def main(cfg: FairseqConfig) -> None:
         quantizer = None
 
     # Build trainer
-    if cfg.common.model_parallel_size == 1:
-        trainer = Trainer(cfg, task, model, criterion, quantizer)
-    else:
-        trainer = MegatronTrainer(cfg, task, model, criterion)
+    trainer = (
+        Trainer(cfg, task, model, criterion, quantizer)
+        if cfg.common.model_parallel_size == 1
+        else MegatronTrainer(cfg, task, model, criterion)
+    )
+
+    # assign the teacher model (is present) to the trainer
+    # we had to build the teacher model first before the student and trainer
+    # to avoid over-writing the generator for beam-search of the student with that of the teacher
+    if (cfg.task._name == "seq2seq_lm_distillation") and (
+        cfg.criterion._name == "lm_distillation_loss"
+    ):
+        trainer.assign_teacher_model(teacher_model)
+
     logger.info(
         "training on {} devices (GPUs/TPUs)".format(
             cfg.distributed_training.distributed_world_size
@@ -236,13 +403,19 @@ def should_stop_early(cfg: DictConfig, valid_loss: float) -> bool:
     if cfg.checkpoint.patience <= 0:
         return False
 
-    def is_better(a, b):
-        return a > b if cfg.checkpoint.maximize_best_checkpoint_metric else a < b
+    is_better = lambda a, b: (
+        a > b if cfg.checkpoint.maximize_best_checkpoint_metric else a < b
+    )
 
     prev_best = getattr(should_stop_early, "best", None)
     if prev_best is None or is_better(valid_loss, prev_best):
         should_stop_early.best = valid_loss
         should_stop_early.num_runs = 0
+        logger.info(
+            "remaining patience {}".format(
+                cfg.checkpoint.patience - should_stop_early.num_runs
+            )
+        )
         return False
     else:
         should_stop_early.num_runs += 1
@@ -307,9 +480,8 @@ def train(
             if distributed_utils.is_master(cfg.distributed_training)
             else None
         ),
-        wandb_run_name=os.environ.get(
-            "WANDB_NAME", os.path.basename(cfg.checkpoint.save_dir)
-        ),
+        wandb_run_name=cfg.common.wandb_run_name
+        or os.environ.get("WANDB_NAME", os.path.basename(cfg.checkpoint.save_dir)),
         azureml_logging=(
             cfg.common.azureml_logging
             if distributed_utils.is_master(cfg.distributed_training)
@@ -321,10 +493,18 @@ def train(
     trainer.begin_epoch(epoch_itr.epoch)
 
     valid_subsets = cfg.dataset.valid_subset.split(",")
-    should_stop = False
+    should_stop, end_of_epoch = False, False
     num_updates = trainer.get_num_updates()
     logger.info("Start iterating over samples")
     for i, samples in enumerate(progress):
+        # run one validation sanity check epoch
+        if cfg.common.run_sanity_validation_steps:
+            logger.info("running one sanity check validation epoch")
+            valid_losses, should_stop = validate_and_save(
+                cfg, trainer, task, epoch_itr, valid_subsets, end_of_epoch
+            )
+            cfg.common.run_sanity_validation_steps = False
+
         with metrics.aggregate("train_inner"), torch.autograd.profiler.record_function(
             "train_step-%d" % i
         ):
@@ -417,7 +597,8 @@ def validate_and_save(
     )
     do_validate = (
         (
-            (not end_of_epoch and do_save)  # validate during mid-epoch saves
+            cfg.common.run_sanity_validation_steps
+            or (not end_of_epoch and do_save)  # validate during mid-epoch saves
             or (end_of_epoch and epoch_itr.epoch % cfg.dataset.validate_interval == 0)
             or should_stop
             or (
@@ -437,7 +618,6 @@ def validate_and_save(
 
     should_stop |= should_stop_early(cfg, valid_losses[0])
 
-    # Save checkpoint
     if do_save or should_stop:
         cp_path = checkpoint_utils.save_checkpoint(
             cfg.checkpoint, trainer, epoch_itr, valid_losses[0]
@@ -505,9 +685,8 @@ def validate(
                 if distributed_utils.is_master(cfg.distributed_training)
                 else None
             ),
-            wandb_run_name=os.environ.get(
-                "WANDB_NAME", os.path.basename(cfg.checkpoint.save_dir)
-            ),
+            wandb_run_name=cfg.common.wandb_run_name
+            or os.environ.get("WANDB_NAME", os.path.basename(cfg.checkpoint.save_dir)),
         )
 
         # create a new root metrics aggregator so validation metrics
@@ -553,7 +732,7 @@ def get_valid_stats(
 
 
 def cli_main(
-    modify_parser: Optional[Callable[[argparse.ArgumentParser], None]] = None
+    modify_parser: Optional[Callable[[argparse.ArgumentParser], None]] = None,
 ) -> None:
     parser = options.get_training_parser()
     args = options.parse_args_and_arch(parser, modify_parser=modify_parser)
